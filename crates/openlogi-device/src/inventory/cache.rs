@@ -19,6 +19,17 @@ use crate::backend::NodeId;
 /// event-driven scans are intentionally irregular.
 pub(super) const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long a directly attached device's feature table is reused while the
+/// device keeps answering its battery read.
+///
+/// The recovery scan runs no more often than [`REFRESH_INTERVAL`], so without
+/// this every scan re-walked the table: some fifty frames to each Bluetooth
+/// device twice a minute, enough traffic to a sleeping peripheral to line up
+/// with link supervision timeouts. A battery reply proves the channel alive in
+/// one round-trip; a missing reply still falls through to the full walk, which
+/// is what detects a dead channel.
+pub(super) const DIRECT_WALK_INTERVAL: Duration = Duration::from_hours(1);
+
 /// Stable identity used to memoize a device's probe across `enumerate` ticks.
 /// Keyed on the device's *own* identity (never its slot) so a re-paired or
 /// moved device can't inherit another device's cached probe.
@@ -126,6 +137,34 @@ pub(super) fn is_stale(cached: &Cached, now: Instant) -> bool {
     now.saturating_duration_since(cached.probed_at) >= REFRESH_INTERVAL
 }
 
+/// Whether a battery reply is enough to keep a stale `cached` entry in use
+/// (see [`DIRECT_WALK_INTERVAL`]). Receiver slots keep the plain refresh.
+fn battery_reply_suffices(id: Option<&CacheKey>, cached: &Cached, now: Instant) -> bool {
+    matches!(id, Some(CacheKey::Direct(_)))
+        && now.saturating_duration_since(cached.probed_at) < DIRECT_WALK_INTERVAL
+}
+
+/// Re-read just the volatile battery (#153) through the memoized feature index
+/// and fold it into the cached entry. `None` when the device has no battery
+/// feature or did not answer.
+async fn reuse_with_battery(
+    channel: &Arc<HidppChannel>,
+    index: u8,
+    id: Option<&CacheKey>,
+    cached: &Cached,
+) -> Option<(ProbedFeatures, CacheOutcome)> {
+    let probe = cached.battery?;
+    let key = id?.clone();
+    let battery = read_battery(channel, index, probe).await?;
+    let mut entry = cached.clone();
+    entry.probe.battery = Some(hold_percentage_while_charging(
+        battery,
+        cached.probe.battery.as_ref(),
+        probe,
+    ));
+    Some((entry.probe.clone(), CacheOutcome::Update(key, entry)))
+}
+
 /// Decide a device's probe: reuse a fresh cache, or (online + miss/stale)
 /// re-probe — but keep the last-known immutable data if the re-probe fails
 /// rather than overwriting it with an empty default. An unprobed offline device
@@ -144,6 +183,12 @@ pub(super) async fn probe_or_reuse(
         subscriptions.register_device(index, cached.events);
     }
     if online && cached.is_none_or(|c| is_stale(c, now)) {
+        if let Some(c) = cached
+            && battery_reply_suffices(id.as_ref(), c, now)
+            && let Some(reused) = reuse_with_battery(channel, index, id.as_ref(), c).await
+        {
+            return reused;
+        }
         let (mut fresh, battery, events) = probe_features(channel, index, subscriptions).await;
         if let (Some(reading), Some(probe)) = (fresh.battery.take(), battery) {
             fresh.battery = Some(hold_percentage_while_charging(
@@ -199,20 +244,12 @@ pub(super) async fn probe_or_reuse(
     }
     match cached {
         Some(c) => {
-            // Cache hit: the immutable data is reused as-is, but the battery is
-            // volatile (#153) — re-read just it through the memoized feature
-            // index and fold the reading back into the cache. A failed read
-            // (asleep, mid-host-switch) keeps the last-known value.
-            if online
-                && let Some(probe) = c.battery
-                && let Some(key) = id.clone()
-                && let Some(battery) = read_battery(channel, index, probe).await
+            // Cache hit: the immutable data is reused as-is, with only the
+            // battery re-read. A failed read (asleep, mid-host-switch) keeps
+            // the last-known value.
+            if online && let Some(reused) = reuse_with_battery(channel, index, id.as_ref(), c).await
             {
-                let battery =
-                    hold_percentage_while_charging(battery, c.probe.battery.as_ref(), probe);
-                let mut entry = c.clone();
-                entry.probe.battery = Some(battery);
-                return (entry.probe.clone(), CacheOutcome::Update(key, entry));
+                return reused;
             }
             (c.probe.clone(), seen(id))
         }

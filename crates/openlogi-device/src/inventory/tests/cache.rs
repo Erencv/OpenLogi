@@ -164,3 +164,71 @@ async fn successful_channel_open_resets_eviction_but_not_inventory_grace() {
     assert!(!first_incomplete_probe.evict_channel);
     assert!(first_incomplete_probe.inventory.is_none());
 }
+
+/// The feature index of each request a direct device receives when its cached
+/// entry is `age` old. A walk opens with a ping of the root feature.
+async fn requests_to_a_direct_device_probed(
+    age: Duration,
+    responder: crate::channel::scripted::Responder,
+) -> Vec<u8> {
+    let (raw, handle) = ScriptedRawHidChannel::with_responder(responder);
+    let channel = scripted_channel(raw).await;
+    let writes_before = handle.written_reports().len();
+    let probed_at = Instant::now();
+    let cached = Cached {
+        battery: Some(BatteryProbe::Unified(BATTERY_INDEX)),
+        probed_at,
+        ..cache_entry()
+    };
+    let id = CacheKey::Direct(scripted_node_info("direct").id);
+    probe_or_reuse(
+        &channel,
+        DIRECT_DEVICE_INDEX,
+        Some(id),
+        Some(&cached),
+        true,
+        probed_at + age,
+        None,
+    )
+    .await;
+    handle.written_reports()[writes_before..]
+        .iter()
+        .map(|report| report[2])
+        .collect()
+}
+
+const ROOT_INDEX: u8 = 0x00;
+const BATTERY_INDEX: u8 = 0x08;
+
+/// Answers the battery read with 80 %, good, discharging; refuses the rest.
+fn battery_only(request: &[u8]) -> Option<Vec<u8>> {
+    if request[2] != BATTERY_INDEX {
+        return Some(feature_error(request, 2));
+    }
+    let mut response = vec![0u8; 20];
+    response[0] = 0x11;
+    response[1..4].copy_from_slice(&request[1..4]);
+    response[4..7].copy_from_slice(&[80, 4, 0]);
+    Some(response)
+}
+
+#[tokio::test]
+async fn stale_direct_device_that_answers_its_battery_read_is_not_walked() {
+    let requests = requests_to_a_direct_device_probed(REFRESH_INTERVAL * 2, battery_only).await;
+    assert_eq!(requests, [BATTERY_INDEX]);
+}
+
+#[tokio::test]
+async fn stale_direct_device_is_walked_when_the_battery_read_fails() {
+    let requests = requests_to_a_direct_device_probed(REFRESH_INTERVAL * 2, |request| {
+        Some(feature_error(request, 2))
+    })
+    .await;
+    assert_eq!(requests, [BATTERY_INDEX, ROOT_INDEX]);
+}
+
+#[tokio::test]
+async fn direct_device_is_walked_again_once_the_walk_interval_elapses() {
+    let requests = requests_to_a_direct_device_probed(DIRECT_WALK_INTERVAL, battery_only).await;
+    assert_eq!(requests, [ROOT_INDEX]);
+}

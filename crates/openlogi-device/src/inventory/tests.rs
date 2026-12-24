@@ -10,11 +10,11 @@ use openlogi_core::device::{
 };
 
 use super::cache::{
-    CACHE_MISS_GRACE, CacheKey, CacheOutcome, Cached, REFRESH_INTERVAL, backfill_identity,
-    is_stale, keep_known_capabilities,
+    CACHE_MISS_GRACE, CacheKey, CacheOutcome, Cached, DIRECT_WALK_INTERVAL, REFRESH_INTERVAL,
+    backfill_identity, is_stale, keep_known_capabilities, probe_or_reuse,
 };
 use super::events::EventFeatureIndices;
-use super::features::ProbedFeatures;
+use super::features::{BatteryProbe, ProbedFeatures};
 use super::ledger;
 use super::probe::{
     NodeProbe, PassContext, ProbeVerdict, assemble_bolt_probe, assemble_unifying_device,
@@ -28,7 +28,8 @@ use super::{
 };
 use crate::backend::{NodeId, NodeInfo};
 use crate::channel::scripted::{
-    ScriptedBackend, ScriptedOpen, ScriptedRawHidChannel, scripted_channel, scripted_node_info,
+    ScriptedBackend, ScriptedOpen, ScriptedRawHidChannel, feature_error, scripted_channel,
+    scripted_node_info,
 };
 use crate::host_lock;
 use crate::{DIRECT_DEVICE_INDEX, DeviceRoute};
